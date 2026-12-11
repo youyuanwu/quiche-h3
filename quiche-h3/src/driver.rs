@@ -2557,6 +2557,10 @@ impl<B: Buf + Send + 'static> QuicheDriver<B> {
             if let Some(op) = state.send_ops.pop_front() {
                 op.complete(Ok(()));
             }
+            // A finished send half can no longer be stopped. `poll_stopped`
+            // watches the status cell, which a graceful finish never sets, so
+            // wake it here after the completion is published.
+            state.status.wake_watcher();
         }
         // A sent FIN closes the send direction: mark it done so contract A
         // reclaims an admitted bidi once its recv half also ends.
@@ -4009,6 +4013,34 @@ mod tests {
             done.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
+    }
+
+    /// A graceful finish never sets the status cell, so completing it must wake
+    /// the cell's watcher for `poll_stopped` to resolve.
+    #[test]
+    fn accepted_fin_wakes_status_watcher() {
+        struct Flag(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Flag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (mut d, _h) = driver();
+        let mut c = MockConn::new();
+        let state = StreamSendState::new();
+        let status = state.status.clone();
+        d.send.insert(0, state);
+        let flag = Arc::new(Flag(std::sync::atomic::AtomicBool::new(false)));
+        status.register_watcher(&std::task::Waker::from(Arc::clone(&flag)));
+
+        let mut fin = push_finish(&mut d, 0);
+        d.apply_inbox(&mut c);
+        assert!(!flag.0.load(Ordering::SeqCst));
+        d.stage_send(&mut c);
+        assert!(matches!(fin.try_recv(), Ok(Ok(()))));
+        assert!(flag.0.load(Ordering::SeqCst), "watcher woken by the finish");
+        assert!(status.get().is_none(), "a graceful finish sets no terminal");
     }
 
     /// Issue #10 (§5.3a coalesce): a `Write` whose buffer fully fits the send
