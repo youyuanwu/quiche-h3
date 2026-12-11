@@ -12,7 +12,7 @@ repository = "https://github.com/youyuanwu/quiche-h3"
 # tokio-quiche 0.20 re-exports quiche (0.30); h3 0.0.8.
 [workspace.dependencies]
 tokio-quiche = "0.23"
-h3 = "0.0.8"
+h3 = "0.0.9"
 bytes = "1"
 futures = "0.3"
 tokio = { version = "1" }

@@ -44,6 +44,7 @@ impl std::error::Error for DummyErr {}
 fn h3_connection_error_variants_are_stable() {
     let variants = [
         ConnectionErrorIncoming::ApplicationClose { error_code: 0x100 },
+        ConnectionErrorIncoming::ConnectionClosed { error_code: 0x1 },
         ConnectionErrorIncoming::Timeout,
         ConnectionErrorIncoming::InternalError("internal".to_string()),
         ConnectionErrorIncoming::Undefined(Arc::new(DummyErr)),
@@ -54,6 +55,9 @@ fn h3_connection_error_variants_are_stable() {
         match v {
             ConnectionErrorIncoming::ApplicationClose { error_code } => {
                 assert_eq!(error_code, 0x100);
+            }
+            ConnectionErrorIncoming::ConnectionClosed { error_code } => {
+                assert_eq!(error_code, 0x1);
             }
             ConnectionErrorIncoming::Timeout => {}
             ConnectionErrorIncoming::InternalError(msg) => assert_eq!(msg, "internal"),
