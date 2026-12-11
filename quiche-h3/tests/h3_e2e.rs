@@ -349,3 +349,63 @@ async fn bidirectional_ping_pong_streaming_never_deadlocks() {
 
     drive.abort();
 }
+
+/// The server waits on `stopped()` without sending anything on the request
+/// stream, and the client's STOP_SENDING resolves it with the client's code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_server_stream_observes_client_stop_sending() {
+    let certs = TestCerts::generate();
+
+    // --- server ---
+    let server_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_udp.local_addr().unwrap();
+    let mut acceptors =
+        H3QuicheAcceptor::bind([server_udp], &server_config(&certs)).expect("bind acceptor");
+    let mut acceptor = acceptors.pop().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let conn: quiche_h3::Connection<Bytes> = acceptor
+            .accept()
+            .await
+            .expect("accept ok")
+            .expect("accepted a connection");
+        let mut h3_conn = h3::server::Connection::new(conn)
+            .await
+            .expect("h3 server handshake");
+        let resolver = h3_conn
+            .accept()
+            .await
+            .expect("accept request")
+            .expect("one request stream");
+        let (_req, mut stream) = resolver.resolve_request().await.expect("resolve request");
+
+        stream.stopped().await.expect("stopped")
+    });
+
+    // --- client ---
+    let connector = H3QuicheConnector::new(server_addr, "localhost".to_string(), client_config())
+        .expect("build connector");
+    let conn = connector.connect().await.expect("client connect ok");
+    let (mut driver, mut send_request) = h3::client::new(conn).await.expect("h3 client handshake");
+    let drive = tokio::spawn(async move {
+        let _ = futures::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    let req = http::Request::builder()
+        .method(http::Method::GET)
+        .uri("https://localhost/")
+        .body(())
+        .unwrap();
+    let mut stream = send_request.send_request(req).await.expect("send_request");
+    stream.finish().await.expect("finish request body");
+    stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+
+    let code = tokio::time::timeout(DEADLINE, server_task)
+        .await
+        .expect("server observed STOP_SENDING before deadline")
+        .expect("server task ok");
+    assert_eq!(code, Some(h3::error::Code::H3_REQUEST_CANCELLED));
+
+    drop(stream);
+    drive.abort();
+}

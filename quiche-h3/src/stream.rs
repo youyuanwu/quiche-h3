@@ -40,6 +40,19 @@ fn conn_terminal_stream_err(term: &Arc<ConnTerminal>) -> StreamErrorIncoming {
     }
 }
 
+/// Map a send terminal to the `poll_stopped` result: a peer `STOP_SENDING`
+/// yields its code, a connection terminal is an error (§8.4).
+fn stopped_result(end: &SendEnd) -> Result<Option<u64>, StreamErrorIncoming> {
+    match end {
+        SendEnd::Stopped { error_code } => Ok(Some(*error_code)),
+        // `Reset` is always this adapter's own reset (a peer RESET_STREAM ends
+        // the receive direction, not this one). The peer can no longer stop a
+        // reset stream, so it resolves like a finished one, as quinn does.
+        SendEnd::Reset { .. } => Ok(None),
+        SendEnd::Conn(_) => Err(end.to_h3()),
+    }
+}
+
 // ===================================================================
 // Receive half
 // ===================================================================
@@ -260,6 +273,49 @@ impl<B: Buf> H3SendStream<B> {
         match self.terminal_now(cx) {
             Some(end) => end.to_h3(),
             None => internal_stream_error(msg),
+        }
+    }
+
+    /// The `poll_stopped` outcome visible right now, without registering a
+    /// waker. A local reset outranks everything, as in
+    /// [`terminal_now`](Self::terminal_now), so a peer `STOP_SENDING`
+    /// published after it still yields `Ok(None)`; a recorded finish outranks
+    /// a terminal published after it, so the result is sticky.
+    fn stopped_now(&mut self) -> Option<Result<Option<u64>, StreamErrorIncoming>> {
+        if let Some(end) = &self.local_terminal {
+            return Some(stopped_result(end));
+        }
+        if self.finish_result.is_none() {
+            // Non-registering read: the finish completion's waker belongs to
+            // `poll_finish`. Recording the result here keeps `poll_finish`
+            // returning the same value later.
+            if let Some(rx) = self.finish_completion.as_mut() {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        self.finish_completion = None;
+                        self.finish_result = Some(result);
+                    }
+                    Err(oneshot::error::TryRecvError::Empty) => {}
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        self.finish_completion = None;
+                        let end = self.terminal_now_noctx().unwrap_or_else(|| {
+                            SendEnd::Conn(Arc::new(ConnTerminal::Internal(
+                                "finish completion cancelled without a terminal",
+                            )))
+                        });
+                        self.finish_result = Some(Err(end));
+                    }
+                }
+            }
+        }
+        match &self.finish_result {
+            // The worker completes a finish once quiche accepts the FIN, not
+            // once the peer acknowledges all data, which this crate cannot
+            // observe. A STOP_SENDING that arrives between the two is
+            // therefore reported as `Ok(None)` rather than `Ok(Some(code))`.
+            Some(Ok(())) => Some(Ok(None)),
+            Some(Err(end)) => Some(stopped_result(end)),
+            None => self.status.get().map(|end| stopped_result(&end)),
         }
     }
 
@@ -487,6 +543,24 @@ impl<B: Buf> quic::SendStream<B> for H3SendStream<B> {
         });
     }
 
+    fn poll_stopped(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<u64>, StreamErrorIncoming>> {
+        if let Some(result) = self.stopped_now() {
+            return Poll::Ready(result);
+        }
+        // Registered on the cell's watcher slot, so a `poll_ready` or
+        // `poll_finish` waker on another context is neither replaced nor
+        // replacing. The worker wakes this slot on a published send terminal
+        // and on a completed finish; recheck after registering.
+        self.status.register_watcher(cx.waker());
+        match self.stopped_now() {
+            Some(result) => Poll::Ready(result),
+            None => Poll::Pending,
+        }
+    }
+
     fn send_id(&self) -> StreamId {
         stream_id(self.id)
     }
@@ -545,6 +619,12 @@ impl<B: Buf> quic::SendStream<B> for H3Stream<B> {
     }
     fn reset(&mut self, reset_code: u64) {
         self.send.reset(reset_code)
+    }
+    fn poll_stopped(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<u64>, StreamErrorIncoming>> {
+        self.send.poll_stopped(cx)
     }
     fn send_id(&self) -> StreamId {
         self.send.send_id()
@@ -1203,6 +1283,139 @@ mod tests {
             Poll::Ready(Err(StreamErrorIncoming::StreamTerminated { error_code: 7 })) => {}
             other => panic!("expected sticky StreamTerminated, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn poll_stopped_pending_while_idle_then_reports_stop() {
+        let (status, mut send, _crx) = send_half(0);
+        let woken = Arc::new(AtomicBool::new(false));
+        let waker = flag_waker(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(send.poll_stopped(&mut cx).is_pending());
+        assert!(!woken.load(Ordering::SeqCst));
+
+        status.set(SendEnd::Stopped { error_code: 7 });
+        assert!(
+            woken.load(Ordering::SeqCst),
+            "STOP_SENDING wakes poll_stopped"
+        );
+        assert!(matches!(
+            send.poll_stopped(&mut cx),
+            Poll::Ready(Ok(Some(7)))
+        ));
+        // Sticky.
+        assert!(matches!(
+            send.poll_stopped(&mut cx),
+            Poll::Ready(Ok(Some(7)))
+        ));
+    }
+
+    #[test]
+    fn poll_stopped_reports_none_after_local_reset() {
+        let mut cx = noop_cx();
+
+        // A local reset outranks a STOP_SENDING the worker publishes later.
+        let (status, mut send, _crx) = send_half(0);
+        send.reset(9);
+        assert!(matches!(send.poll_stopped(&mut cx), Poll::Ready(Ok(None))));
+        status.set(SendEnd::Stopped { error_code: 7 });
+        assert!(matches!(send.poll_stopped(&mut cx), Poll::Ready(Ok(None))));
+
+        // The reset as published by the worker.
+        let (status, mut send, _crx) = send_half(4);
+        status.set(SendEnd::Reset { error_code: 3 });
+        assert!(matches!(send.poll_stopped(&mut cx), Poll::Ready(Ok(None))));
+    }
+
+    #[test]
+    fn poll_stopped_errors_on_connection_terminal() {
+        let mut cx = noop_cx();
+
+        // The connection ended underneath the stream.
+        let (status, mut send, _crx) = send_half(8);
+        status.set(SendEnd::Conn(Arc::new(ConnTerminal::Timeout)));
+        match send.poll_stopped(&mut cx) {
+            Poll::Ready(Err(StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: ConnectionErrorIncoming::Timeout,
+            })) => {}
+            other => panic!("expected connection error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn poll_stopped_reports_none_once_finish_completes() {
+        let (status, mut send, mut crx) = send_half(0);
+        let mut cx = noop_cx();
+        assert!(send.poll_finish(&mut cx).is_pending());
+        let done = match crx.try_recv() {
+            Ok(DriverCommand::Finish { id: 0, done }) => done,
+            other => panic!("expected Finish, got {other:?}"),
+        };
+
+        let woken = Arc::new(AtomicBool::new(false));
+        let waker = flag_waker(woken.clone());
+        let mut watch_cx = Context::from_waker(&waker);
+        assert!(send.poll_stopped(&mut watch_cx).is_pending());
+
+        // What the worker does once quiche accepts the FIN.
+        done.send(Ok(())).unwrap();
+        status.wake_watcher();
+        assert!(woken.load(Ordering::SeqCst), "finish wakes poll_stopped");
+        assert!(matches!(
+            send.poll_stopped(&mut watch_cx),
+            Poll::Ready(Ok(None))
+        ));
+        // The finish result stays available to `poll_finish`, and a terminal
+        // published afterward does not change either result.
+        status.set(SendEnd::Stopped { error_code: 7 });
+        assert!(matches!(send.poll_finish(&mut cx), Poll::Ready(Ok(()))));
+        assert!(matches!(
+            send.poll_stopped(&mut watch_cx),
+            Poll::Ready(Ok(None))
+        ));
+    }
+
+    #[test]
+    fn poll_stopped_reports_stop_that_failed_the_finish() {
+        let (status, mut send, mut crx) = send_half(0);
+        let mut cx = noop_cx();
+        assert!(send.poll_finish(&mut cx).is_pending());
+        let done = match crx.try_recv() {
+            Ok(DriverCommand::Finish { id: 0, done }) => done,
+            other => panic!("expected Finish, got {other:?}"),
+        };
+        status.set(SendEnd::Stopped { error_code: 5 });
+        done.send(Err(SendEnd::Stopped { error_code: 5 })).unwrap();
+        assert!(matches!(
+            send.poll_stopped(&mut cx),
+            Poll::Ready(Ok(Some(5)))
+        ));
+        match send.poll_finish(&mut cx) {
+            Poll::Ready(Err(StreamErrorIncoming::StreamTerminated { error_code: 5 })) => {}
+            other => panic!("expected StreamTerminated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn poll_stopped_and_poll_ready_wakers_do_not_replace_each_other() {
+        let (status, mut send, _crx) = send_half(0);
+        let stopped_woken = Arc::new(AtomicBool::new(false));
+        let ready_woken = Arc::new(AtomicBool::new(false));
+        let stopped_waker = flag_waker(stopped_woken.clone());
+        let ready_waker = flag_waker(ready_woken.clone());
+
+        assert!(send
+            .poll_stopped(&mut Context::from_waker(&stopped_waker))
+            .is_pending());
+        // An idle `poll_ready` registers on the status cell's poller slot.
+        assert!(matches!(
+            send.poll_ready(&mut Context::from_waker(&ready_waker)),
+            Poll::Ready(Ok(()))
+        ));
+
+        status.set(SendEnd::Stopped { error_code: 7 });
+        assert!(stopped_woken.load(Ordering::SeqCst), "poll_stopped woken");
+        assert!(ready_woken.load(Ordering::SeqCst), "poll_ready woken");
     }
 
     /// SF-3 / SC-004: K sequential `send_data`→`poll_ready` cycles reuse a single

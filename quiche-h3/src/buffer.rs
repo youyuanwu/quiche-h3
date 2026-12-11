@@ -60,6 +60,11 @@ where
 /// one per-direction accept method), so the two accept cells each get their own
 /// waker even if polled on different tasks (§5 finding 5).
 ///
+/// A second, independent slot serves a *watcher*
+/// ([`register_watcher`](TerminalCell::register_watcher)) that observes the
+/// cell alongside the poller without replacing its waker or being replaced by
+/// it. [`set`](TerminalCell::set) wakes both.
+///
 /// `tokio::sync::watch` is unsuitable because `changed()` is an async future
 /// while the `h3::quic` methods are synchronous `poll_*(cx)` fns.
 pub(crate) struct TerminalCell<T> {
@@ -69,6 +74,7 @@ pub(crate) struct TerminalCell<T> {
 struct TerminalInner<T> {
     value: Mutex<Option<T>>,
     waker: AtomicWaker,
+    watcher: AtomicWaker,
 }
 
 impl<T> Clone for TerminalCell<T> {
@@ -91,13 +97,14 @@ impl<T: Clone> TerminalCell<T> {
             inner: Arc::new(TerminalInner {
                 value: Mutex::new(None),
                 waker: AtomicWaker::new(),
+                watcher: AtomicWaker::new(),
             }),
         }
     }
 
     /// Publish the terminal value. First-writer-wins: returns `true` if this
-    /// call installed the value (and woke the poller), `false` if a value was
-    /// already present (no-op, no second wake).
+    /// call installed the value (and woke the poller and the watcher), `false`
+    /// if a value was already present (no-op, no second wake).
     pub(crate) fn set(&self, value: T) -> bool {
         {
             let mut slot = self.inner.value.lock().expect("TerminalCell poisoned");
@@ -107,7 +114,21 @@ impl<T: Clone> TerminalCell<T> {
             *slot = Some(value);
         }
         self.inner.waker.wake();
+        self.inner.watcher.wake();
         true
+    }
+
+    /// Register the watcher's waker. The caller must re-read its state after
+    /// registering, as [`poll`](TerminalCell::poll) does, so a value installed
+    /// in between is not missed.
+    pub(crate) fn register_watcher(&self, waker: &Waker) {
+        self.inner.watcher.register(waker);
+    }
+
+    /// Wake the watcher without installing a value, for a watched state change
+    /// that lives outside the cell. Publish that state before calling this.
+    pub(crate) fn wake_watcher(&self) {
+        self.inner.watcher.wake();
     }
 
     /// Clone out the current value, if any (fast path / non-registering read).
@@ -596,6 +617,42 @@ mod tests {
         );
         // Re-poll observes the sticky value.
         assert_eq!(cell.poll(&mut cx), Poll::Ready(99));
+    }
+
+    #[test]
+    fn terminal_cell_set_wakes_poller_and_watcher() {
+        let cell = TerminalCell::<u32>::new();
+        let polled = Arc::new(AtomicBool::new(false));
+        let watched = Arc::new(AtomicBool::new(false));
+        let poll_waker = flag_waker(polled.clone());
+        let watch_waker = flag_waker(watched.clone());
+        // Watcher registered first, poller second: neither replaces the other.
+        cell.register_watcher(&watch_waker);
+        assert_eq!(
+            cell.poll(&mut Context::from_waker(&poll_waker)),
+            Poll::Pending
+        );
+        assert!(cell.set(3));
+        assert!(polled.load(Ordering::SeqCst), "poller woken");
+        assert!(watched.load(Ordering::SeqCst), "watcher woken");
+    }
+
+    #[test]
+    fn terminal_cell_wake_watcher_leaves_poller_and_value() {
+        let cell = TerminalCell::<u32>::new();
+        let polled = Arc::new(AtomicBool::new(false));
+        let watched = Arc::new(AtomicBool::new(false));
+        let poll_waker = flag_waker(polled.clone());
+        let watch_waker = flag_waker(watched.clone());
+        assert_eq!(
+            cell.poll(&mut Context::from_waker(&poll_waker)),
+            Poll::Pending
+        );
+        cell.register_watcher(&watch_waker);
+        cell.wake_watcher();
+        assert!(watched.load(Ordering::SeqCst), "watcher woken");
+        assert!(!polled.load(Ordering::SeqCst), "poller not woken");
+        assert_eq!(cell.get(), None);
     }
 
     // §11 "TerminalCell set-vs-register race": the value is installed exactly
